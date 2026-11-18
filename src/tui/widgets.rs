@@ -1055,13 +1055,15 @@ pub enum FormKey {
 }
 
 /// A cyan box of typed fields: labels in one column, values in the next. Enter
-/// moves to the next field and submits on the last, `tab`/`ctrl-j` and
-/// `shift-tab`/`ctrl-k` move between fields, and every field edits like a shell
+/// submits from any field, `tab`/`ctrl-j` and `shift-tab`/`ctrl-k` move
+/// between fields, and every field edits like a shell
 /// line through `Query::on_key`.
 pub struct Form {
     pub title: String,
     pub fields: Vec<Field>,
     pub at: usize,
+    /// One dim line under the fields, for what stays true once they are filled.
+    pub note: Option<String>,
 }
 
 /// Where a form's values start, and the furthest a long label may push them.
@@ -1074,7 +1076,14 @@ impl Form {
             title: title.into(),
             fields,
             at: 0,
+            note: None,
         }
+    }
+
+    /// The same form with `note` under its fields.
+    pub fn with_note(mut self, note: String) -> Form {
+        self.note = Some(note);
+        self
     }
 
     /// A field's value with the spaces around it dropped.
@@ -1090,16 +1099,14 @@ impl Form {
         match code {
             KeyCode::Esc => return FormKey::Cancel,
             KeyCode::Enter => {
-                // A blank the submit would refuse is where the cursor goes,
-                // rather than past it.
+                // A blank starred field refuses the submit and takes the cursor.
                 let blank = self
                     .fields
                     .iter()
                     .position(|f| f.required && f.value.text.trim().is_empty());
                 match blank {
-                    Some(i) if i <= self.at || self.at == last => self.at = i,
-                    _ if self.at < last => self.at += 1,
-                    _ => return FormKey::Submit,
+                    Some(i) => self.at = i,
+                    None => return FormKey::Submit,
                 }
             }
             KeyCode::Tab => self.at = if self.at == last { 0 } else { self.at + 1 },
@@ -1155,13 +1162,11 @@ impl Form {
             }
             lines.push(Line::from(spans));
         }
+        if let Some(note) = &self.note {
+            lines.push(Line::from(Span::styled(note.clone(), dim)));
+        }
         lines.push(Line::from(""));
-        let enter = if self.at + 1 == self.fields.len() {
-            "↵ submit"
-        } else {
-            "↵ next"
-        };
-        let mut keys = vec![enter, CANCEL];
+        let mut keys = vec!["↵ submit", CANCEL];
         if self.fields.iter().any(|f| f.required) {
             keys.push("* required");
         }

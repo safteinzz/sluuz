@@ -7,7 +7,7 @@
 pub mod load;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use walkdir::WalkDir;
 
@@ -354,9 +354,94 @@ pub fn git_run(repo: &str, args: &[&str]) -> (bool, String) {
     }
 }
 
+/// Paths as the user typed them in `from`, rewritten relative to the repo
+/// root, which is where every git call here runs from: `.env` typed in a
+/// subdirectory would otherwise be read as `<root>/.env`. git reads them first
+/// from where they were typed, so a path it refuses there (outside the repo,
+/// unknown magic) is refused here in its words.
+pub fn root_paths(from: &str, paths: &[String]) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    // only git's verdict is wanted, and an exclude alone lists every file
+    let check = Command::new("git")
+        .arg("-C")
+        .arg(from)
+        .args(["ls-files", "--"])
+        .args(paths)
+        .stdout(Stdio::null())
+        .output();
+    match check {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => return Err(git_words(&String::from_utf8_lossy(&out.stderr))),
+        Err(e) => return Err(e.to_string()),
+    }
+    let prefix = git_capture(from, &["rev-parse", "--show-prefix"]).unwrap_or_default();
+    Ok(paths.iter().map(|p| rebase_path(p, &prefix)).collect())
+}
+
+/// Rewrite one pathspec so it means from the repo root what it meant from
+/// `prefix` (`git rev-parse --show-prefix`, e.g. `PROD/`, empty at the root).
+/// Magic keeps its words and only its pattern moves, unless it is `top` (`:/`)
+/// already.
+fn rebase_path(path: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        return path.to_string();
+    }
+    let Some(rest) = path.strip_prefix(':') else {
+        return fold_path(prefix, path);
+    };
+    if let Some(long) = rest.strip_prefix('(') {
+        return match long.split_once(')') {
+            Some((magic, _)) if magic.split(',').any(|m| m.trim() == "top") => path.to_string(),
+            Some((magic, pattern)) => format!(":({magic}){}", fold_path(prefix, pattern)),
+            None => path.to_string(),
+        };
+    }
+    let end = rest
+        .find(|c| !matches!(c, '/' | '!' | '^'))
+        .unwrap_or(rest.len());
+    let (magic, after) = rest.split_at(end);
+    if magic.contains('/') {
+        return path.to_string();
+    }
+    let pattern = after.strip_prefix(':').unwrap_or(after);
+    format!(":{magic}:{}", fold_path(prefix, pattern))
+}
+
+/// `prefix` and `path` joined with `.` and `..` folded away, the way git folds
+/// them, so `../x` from `PROD/` is `x`, not `PROD/../x`. The root itself is
+/// `.`, because git refuses an empty pathspec. `root_paths` has git refuse a
+/// `..` past the root before this runs. On Windows `\` separates too, as it
+/// does for git there. A rooted `path` is left to git, which reads `/x` as
+/// absolute on Windows too, where Rust needs a drive letter before it says so.
+fn fold_path(prefix: &str, path: &str) -> String {
+    if Path::new(path).has_root() {
+        return path.to_string();
+    }
+    let joined = format!("{prefix}{path}");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in joined.split(|c| c == '/' || (cfg!(windows) && c == '\\')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        return ".".to_string();
+    }
+    parts.join("/")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{find_repos, git_capture, git_words, prunes_on_fetch, short_remote};
+    use super::{
+        find_repos, git_capture, git_capture_raw, git_words, prunes_on_fetch, rebase_path,
+        root_paths, short_remote,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -553,5 +638,93 @@ mod tests {
             5,
             "a long complaint should be cut to five lines, got:\n{words}"
         );
+    }
+
+    #[test]
+    fn a_path_typed_in_a_subdirectory_means_the_same_from_the_root() {
+        let repo = TempRepo::new("root-paths");
+        let root = repo.path();
+        for (file, text) in [
+            ("top.txt", "t"),
+            ("PROD/x.txt", "x"),
+            ("PROD/y.rs", "y"),
+            ("PROD/deep/z.txt", "z"),
+            ("other/w.rs", "w"),
+        ] {
+            let path = repo.0.join(file);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("fixture dir");
+            fs::write(path, text).expect("write fixture");
+        }
+        let sub = format!("{root}/PROD");
+        let status = |at: &str, spec: &str| {
+            git_capture_raw(at, &["status", "--porcelain", "-z", "-uall", "--", spec])
+                .unwrap_or_else(|| panic!("git status -- {spec} in {at}"))
+        };
+        let rooted = [
+            format!(":(exclude){root}/top.txt"),
+            format!(":!:{root}/top.txt"),
+        ];
+        for typed in rooted.iter().map(String::as_str).chain([
+            "x.txt",
+            "./deep",
+            "..",
+            "../other",
+            "..\\other",
+            "..\\other/..",
+            "*.txt",
+            ":!*.txt",
+            ":^deep",
+            ":(exclude)y.rs",
+            ":(exclude,icase)Y.RS",
+            ":/top.txt",
+            ":(top)other",
+            ":!/top.txt",
+        ]) {
+            let rebased = root_paths(&sub, &[typed.to_string()]).expect("a path inside the repo");
+            assert_eq!(
+                status(root, &rebased[0]),
+                status(&sub, typed),
+                "`{typed}` typed in PROD/ became `{}` at the root, which git reads differently",
+                rebased[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_outside_the_repo_is_refused() {
+        let repo = TempRepo::new("root-paths-out");
+        let sub = format!("{}/PROD", repo.path());
+        fs::create_dir_all(&sub).expect("subdirectory");
+        for typed in ["../../elsewhere", "/"] {
+            assert!(
+                root_paths(&sub, &[typed.to_string()]).is_err(),
+                "`{typed}` lies outside the repo, so it should be refused, not narrowed to something inside it"
+            );
+        }
+    }
+
+    #[test]
+    fn at_repo_root_paths_pass_through() {
+        assert_eq!(rebase_path(".env", ""), ".env");
+        assert_eq!(rebase_path("src/main.rs", ""), "src/main.rs");
+    }
+
+    #[test]
+    fn subdir_paths_become_root_relative() {
+        // `slu ilog .env` from PROD/ must look for PROD/.env, not <root>/.env.
+        assert_eq!(rebase_path(".env", "PROD/"), "PROD/.env");
+        assert_eq!(rebase_path("src/a.rs", "a/b/"), "a/b/src/a.rs");
+    }
+
+    #[test]
+    fn dot_and_dotdot_segments_fold() {
+        assert_eq!(rebase_path("./.env", "PROD/"), "PROD/.env");
+        assert_eq!(rebase_path("../.env", "PROD/"), ".env");
+        assert_eq!(rebase_path("../other/x", "a/b/"), "a/other/x");
+    }
+
+    #[test]
+    fn absolute_paths_are_left_to_git() {
+        assert_eq!(rebase_path("/tmp/x", "PROD/"), "/tmp/x");
     }
 }

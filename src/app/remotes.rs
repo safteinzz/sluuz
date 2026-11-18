@@ -173,7 +173,7 @@ impl App {
         });
     }
 
-    /// The form's Enter on its last field. A refusal leaves the form up under
+    /// The form's Enter. A refusal leaves the form up under
     /// git's words, so a typo costs one fix rather than the whole form again.
     pub(super) fn submit_remote(&mut self) {
         let Some(f) = &self.form else {

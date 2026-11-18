@@ -5,16 +5,21 @@
 //! move between the **all**, **staged** and **unstaged** tabs; `s`/`u`/Space
 //! stage / unstage / toggle the selected file, `S`/`U` every file listed, `d`
 //! puts it back as HEAD has it behind a typed gate, `c` commits what is staged,
-//! `e` opens the file in the editor git uses and `K` shows everything about it;
+//! `K` shows everything about it and Enter opens it in `git difftool`, or in the
+//! editor git uses when it is untracked, since git then has nothing to compare;
 //! Ctrl-↑/↓ (or Ctrl-j/k) scroll the diff. `j`/`k` move the file list and `/` filters it by path. `r` reads
 //! the working tree again, for when a build or another terminal has touched it
 //! since this one opened. `?` lists every key. `q` / `Ctrl-C` quit, and so does
 //! `Esc` once no `/` filter is kept.
 //!
+//! `slu istatus <path>...` lists only what changed under those paths, as
+//! `git status <path>` does. `c` still commits everything staged, and its form
+//! says how much of that the list is not showing.
+//!
 //! This is the interactive counterpart to `slu repos` (which is cross-repo).
 
 use crate::git::load::load_blob;
-use crate::git::{git_capture, git_capture_raw, git_run, git_words};
+use crate::git::{git_capture, git_capture_raw, git_run, git_words, root_paths};
 use crate::tui::FRAME;
 use crate::tui::difffeed::DiffFeed;
 use crate::tui::difftool::{DiffTool, run_difftool, run_editor};
@@ -24,7 +29,7 @@ use crate::tui::input::{
     is_right, is_up, norm_esc, stepped,
 };
 use crate::tui::widgets::{
-    BACK, CREATE, Command, CommandLine, DEL, EDIT, FILTER_KEYS, FIND, Field, Form, FormKey, HELP,
+    BACK, CREATE, Command, CommandLine, DEL, FILTER_KEYS, FIND, Field, Form, FormKey, HELP,
     HelpSection, Modal, NOTE, QUIT, Query, REFRESH, Typed, diff_hscrollbar, diff_scrollbar,
     key_footer, list_scrollbar, pane_block, scope_tabs, typed_popup,
 };
@@ -49,7 +54,11 @@ const SCROLL_STEP: u16 = 3;
 const PAN_STEP: u16 = 8;
 
 #[derive(clap::Args)]
-pub struct Args {}
+pub struct Args {
+    /// Only changes under these paths (file or directory)
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<String>,
+}
 
 /// Which slice of the working tree the file list is showing.
 #[derive(Clone, Copy, PartialEq)]
@@ -96,6 +105,10 @@ impl Entry {
     }
     fn untracked(&self) -> bool {
         self.x == '?'
+    }
+    /// A wholly untracked directory, which git lists as one row.
+    fn untracked_dir(&self) -> bool {
+        self.untracked() && self.path.ends_with('/')
     }
     fn in_scope(&self, s: Scope) -> bool {
         match s {
@@ -205,6 +218,9 @@ fn moved_parts<'a>(from: &'a str, to: &'a str) -> Vec<(&'a str, Part)> {
 /// which is what used to make the helpers below take four arguments each.
 struct App {
     root: String,
+    /// What the command line narrowed the list to, relative to `root`. Empty
+    /// is the whole repo.
+    paths: Vec<String>,
     enhanced: bool,
     width: u16,
     entries: Vec<Entry>,
@@ -239,7 +255,7 @@ struct App {
     dfeed: DiffFeed,
 }
 
-pub fn run(_args: Args) {
+pub fn run(args: Args) {
     if !io::stdout().is_terminal() {
         eprintln!("slu istatus needs an interactive terminal - use `git status` instead");
         std::process::exit(1);
@@ -254,9 +270,17 @@ pub fn run(_args: Args) {
             std::process::exit(1);
         }
     };
+    let paths = match root_paths(".", &args.paths) {
+        Ok(paths) => paths,
+        Err(said) => {
+            eprintln!("{said}");
+            std::process::exit(1);
+        }
+    };
 
     let mut app = App {
         root,
+        paths,
         enhanced: false,
         width: 120,
         entries: Vec::new(),
@@ -313,7 +337,7 @@ impl App {
     /// underneath shift.
     fn reload(&mut self) {
         let keep = self.current().map(|e| e.path.clone());
-        self.entries = load_status(&self.root);
+        self.entries = load_status(&self.root, &self.paths);
         self.rescope();
         self.settle_on(keep);
     }
@@ -344,20 +368,35 @@ impl App {
         self.settle_on(keep);
     }
 
-    /// `c`: a form for the commit's message, when something is staged.
+    /// `c`: a form for the commit's message, when something is staged. A
+    /// commit takes the whole index, so under `paths` the form counts the
+    /// staged files the list is not showing.
     fn create_commit(&mut self) {
-        if !self.entries.iter().any(Entry::staged) {
+        let outside = staged_outside(&self.root, &self.paths);
+        if outside == 0 && !self.entries.iter().any(Entry::staged) {
             self.set_failed("nothing staged to commit: s stages a file, S every file");
             return;
         }
-        self.form = Some(Form::new(
+        let mut form = Form::new(
             "new commit",
             vec![Field::new(
                 "message",
                 "what this commit does, one line",
                 true,
             )],
-        ));
+        );
+        if outside > 0 {
+            let files = if outside == 1 { "file" } else { "files" };
+            let also = match self.entries.iter().any(Entry::staged) {
+                true => "also commits",
+                false => "commits only",
+            };
+            form = form.with_note(format!(
+                "{also} {outside} staged {files} outside {}",
+                self.paths.join(" ")
+            ));
+        }
+        self.form = Some(form);
     }
 
     /// The form's submit: `git commit` with its message. A refusal (a hook,
@@ -514,41 +553,27 @@ impl App {
         }
     }
 
-    /// Open the selected file in the user's difftool, matching the comparison
-    /// the pane shows. Returns whether the tree may have changed under it.
-    fn difftool(&mut self, terminal: &mut DefaultTerminal) -> bool {
+    /// Enter: open the selected file in the user's difftool, matching the
+    /// comparison the pane shows, or in their editor when it is untracked,
+    /// since git then has nothing to compare it with. Returns whether the tree
+    /// may have changed under it.
+    fn open(&mut self, terminal: &mut DefaultTerminal) -> bool {
         let Some(e) = self.current().cloned() else {
             return false;
         };
-        if e.untracked() {
-            self.set_failed("untracked - nothing to compare");
-            return false;
-        }
-        let argv = diff_args(&e, cached(&e, self.scope()));
-        let outcome = run_difftool(terminal, self.enhanced, &self.root, &argv);
-        self.width = pane_width(terminal);
-        match outcome {
-            DiffTool::Quiet => {}
-            DiffTool::Note(m) => self.set_failed(m),
-            DiffTool::Failed(modal) => self.modal = Some(modal),
-        }
-        true // a difftool edit may have changed the file
-    }
-
-    /// `e`: open the file under the cursor in the user's editor. Returns whether
-    /// the tree may have changed under it.
-    fn edit(&mut self, terminal: &mut DefaultTerminal) -> bool {
-        let Some(e) = self.current().cloned() else {
-            return false;
+        let outcome = if e.untracked() {
+            if !Path::new(&self.root).join(&e.path).is_file() {
+                self.set_failed(format!(
+                    "nothing to open: `{}` is not a file on disk",
+                    e.path
+                ));
+                return false;
+            }
+            run_editor(terminal, self.enhanced, &self.root, &e.path)
+        } else {
+            let argv = diff_args(&e, cached(&e, self.scope()));
+            run_difftool(terminal, self.enhanced, &self.root, &argv)
         };
-        if !Path::new(&self.root).join(&e.path).is_file() {
-            self.set_failed(format!(
-                "nothing to edit: `{}` is not a file on disk",
-                e.path
-            ));
-            return false;
-        }
-        let outcome = run_editor(terminal, self.enhanced, &self.root, &e.path);
         self.width = pane_width(terminal);
         match outcome {
             DiffTool::Quiet => {}
@@ -811,8 +836,6 @@ impl App {
             self.create_commit();
         } else if code == KeyCode::Char('K') {
             self.inspect();
-        } else if code == KeyCode::Char('e') {
-            reload = self.edit(terminal);
         } else if code == KeyCode::Char('d') {
             self.discard = self.current().map(|e| Discard {
                 entry: e.clone(),
@@ -821,7 +844,7 @@ impl App {
         } else if code == KeyCode::Char('r') {
             reload = true;
         } else if code == KeyCode::Enter {
-            reload = self.difftool(terminal);
+            reload = self.open(terminal);
         }
 
         if reload {
@@ -961,17 +984,48 @@ fn blobs_for(root: &str, entry: &Entry, scope: Scope) -> DiffContext {
     }
 }
 
+/// `git status --porcelain -z` narrowed to `paths`, or the whole repo when
+/// there are none.
+fn status_args(paths: &[String]) -> Vec<&str> {
+    let mut args = vec!["status", "--porcelain", "-z", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    args
+}
+
+/// How many staged files lie outside `paths`, which a commit made from a
+/// narrowed list takes with it. A move counts as both its paths, so one that
+/// leaves `paths` is counted for the side left behind.
+fn staged_outside(root: &str, paths: &[String]) -> usize {
+    if paths.is_empty() {
+        return 0;
+    }
+    let staged = |within: &[String]| -> usize {
+        let mut args = vec![
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "--",
+        ];
+        args.extend(within.iter().map(String::as_str));
+        git_capture_raw(root, &args)
+            .map_or(0, |raw| raw.split('\0').filter(|t| !t.is_empty()).count())
+    };
+    staged(&[]).saturating_sub(staged(paths))
+}
+
 /// Read `git status --porcelain -z` into entries, untracked directories
 /// expanded.
-fn load_status(root: &str) -> Vec<Entry> {
+fn load_status(root: &str, paths: &[String]) -> Vec<Entry> {
     // `git_capture_raw`, not `git_capture`: the porcelain's first column is a
     // SPACE when a file has no staged change, and trimming would eat it on the
     // first record - shifting the status codes and the path by one char.
-    let raw = match git_capture_raw(root, &["status", "--porcelain", "-z"]) {
+    let raw = match git_capture_raw(root, &status_args(paths)) {
         Some(r) => r,
         None => return Vec::new(),
     };
-    expand_untracked_dirs(root, parse_status(&raw))
+    expand_untracked_dirs(root, paths, parse_status(&raw))
 }
 
 /// Parse `git status --porcelain -z`. `-z` NUL-separates records, so paths with
@@ -1011,28 +1065,49 @@ const UNTRACKED_CAP: usize = 25;
 /// Replace each untracked directory with the files inside it, unless there are
 /// more than `UNTRACKED_CAP` of them. git collapses a wholly untracked
 /// directory into one row (`?? development/`) unless it is asked for `-uall`,
-/// and that row says nothing about what is in it.
-fn expand_untracked_dirs(root: &str, entries: Vec<Entry>) -> Vec<Entry> {
+/// and that row says nothing about what is in it. The files are asked for under
+/// the same `paths`, because git collapses a directory even when `paths` leaves
+/// some of its files out, and under `paths` a directory stays one row only when
+/// `paths` leaves none out, since `S` and `d` act on the whole directory.
+fn expand_untracked_dirs(root: &str, paths: &[String], entries: Vec<Entry>) -> Vec<Entry> {
+    if !entries.iter().any(Entry::untracked_dir) {
+        return entries;
+    }
+    let all = untracked_under(root, paths);
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
-        if !(entry.untracked() && entry.path.ends_with('/')) {
+        if !entry.untracked_dir() {
             out.push(entry);
             continue;
         }
-        let inside = untracked_inside(root, &entry.path);
-        match inside.len() {
+        let inside: Vec<Entry> = all
+            .iter()
+            .filter(|e| e.path.starts_with(&entry.path))
+            .cloned()
+            .collect();
+        let n = inside.len();
+        let whole = || {
+            paths.is_empty() || untracked_under(root, std::slice::from_ref(&entry.path)).len() == n
+        };
+        match n {
             0 => out.push(entry),
-            n if n > UNTRACKED_CAP => out.push(Entry { hidden: n, ..entry }),
+            n if n > UNTRACKED_CAP && whole() => out.push(Entry { hidden: n, ..entry }),
             _ => out.extend(inside),
         }
     }
     out
 }
 
-/// The untracked files under one directory, as their own entries.
-fn untracked_inside(root: &str, dir: &str) -> Vec<Entry> {
-    match git_capture_raw(root, &["status", "--porcelain", "-z", "-uall", "--", dir]) {
-        Some(raw) => parse_status(&raw),
+/// Every untracked file under `paths` (the whole repo when empty), each its
+/// own entry.
+fn untracked_under(root: &str, paths: &[String]) -> Vec<Entry> {
+    let mut args = vec!["status", "--porcelain", "-z", "-uall", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    match git_capture_raw(root, &args) {
+        Some(raw) => parse_status(&raw)
+            .into_iter()
+            .filter(Entry::untracked)
+            .collect(),
         None => Vec::new(),
     }
 }
@@ -1060,6 +1135,18 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     spans.push(Span::raw(format!(" {count}")));
     spans.extend(app.query.title_span("/", app.editing, true));
     spans.push(Span::raw(" "));
+    // The paths the list was narrowed to lead the border, so a short list
+    // never reads as a clean repo. They are cut to the room the rest leaves.
+    if !app.paths.is_empty() {
+        let rest: usize = spans.iter().map(Span::width).sum();
+        let room = usize::from(areas[0].width).saturating_sub(rest + 4);
+        let mut label = app.paths.join(" ");
+        if label.chars().count() > room {
+            let kept = room.saturating_sub(1);
+            label = label.chars().take(kept).chain(['…']).collect();
+        }
+        spans.insert(0, Span::raw(format!(" {label} ")));
+    }
     let top_title = Line::from(spans);
     let list = List::new(items)
         .block(pane_block(top_title, true))
@@ -1112,13 +1199,12 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
         true => (FILTER_KEYS.to_vec(), HELP),
         false => {
             let mut keys = vec![
-                "↵ difftool",
+                "↵ open",
                 "s stage",
                 "u unstage",
                 "space flip",
                 "K inspect",
                 CREATE,
-                EDIT,
                 DEL,
                 FIND,
                 REFRESH,
@@ -1191,7 +1277,10 @@ const HELP_ROWS: &[HelpSection] = &[
         &[
             (CTRL_Y_MOVE, "scroll"),
             (CTRL_X_MOVE, "pan"),
-            ("↵", "git difftool"),
+            (
+                "↵",
+                "open in git difftool, or in the editor git uses if untracked",
+            ),
         ],
     ),
     (
@@ -1205,7 +1294,6 @@ const HELP_ROWS: &[HelpSection] = &[
             ("c", "create a commit from what is staged"),
         ],
     ),
-    ("edit", &[("e", "open the file in the editor git uses")]),
     (
         "delete",
         &[
@@ -1330,8 +1418,10 @@ mod tests {
             fs::create_dir_all(&dir).expect("temp dir");
             let repo = TempRepo(dir);
             repo.git(&["init", "-q"]);
-            // set here so the machine's own git config cannot hide the rename
+            // set here so the machine's own git config cannot hide the rename,
+            // or write files back with CRLF as Git for Windows does by default
             repo.git(&["config", "status.renames", "true"]);
+            repo.git(&["config", "core.autocrlf", "false"]);
             repo
         }
 
@@ -1358,6 +1448,64 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_narrowed_list_never_shows_a_file_its_paths_leave_out() {
+        let repo = TempRepo::new("istatus-exclude");
+        repo.write("small/a.rs", "a");
+        repo.write("small/b.txt", "b");
+        for n in 0..=UNTRACKED_CAP {
+            repo.write(&format!("big/f{n}.rs"), "f");
+        }
+        repo.write("big/note.txt", "n");
+        let rows: Vec<String> = load_status(repo.path(), &[":!*.txt".to_string()])
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert!(
+            rows.iter().all(|p| !p.ends_with(".txt")),
+            "a file `:!*.txt` leaves out came back by way of its untracked folder: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|p| p.ends_with('/')),
+            "a folder holding a file the paths leave out stayed one row, so `S` or `d` would reach that file: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_commit_from_a_narrowed_list_counts_the_staged_files_it_cannot_show() {
+        let repo = TempRepo::new("istatus-outside");
+        repo.write("app/a.py", "a");
+        repo.write("lib/moved.py", "m");
+        repo.write("lib/b.py", "b");
+        repo.git(&["add", "."]);
+        repo.git(&[
+            "-c",
+            "user.name=user",
+            "-c",
+            "user.email=user@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "start",
+        ]);
+        repo.write("app/a.py", "a2");
+        repo.write("lib/b.py", "b2");
+        repo.git(&["mv", "lib/moved.py", "app/moved.py"]);
+        repo.git(&["add", "app/a.py", "lib/b.py"]);
+        let app = ["app".to_string()];
+        assert_eq!(
+            staged_outside(repo.path(), &app),
+            2,
+            "outside `app` the commit also takes `lib/b.py` and the move's deletion of `lib/moved.py`"
+        );
+        assert_eq!(
+            staged_outside(repo.path(), &[]),
+            0,
+            "with no paths the list shows every staged file"
+        );
     }
 
     #[test]
@@ -1396,7 +1544,7 @@ mod tests {
         repo.write("junk/keep.log", "keep\n");
         repo.write(".git/info/exclude", "*.log\n");
 
-        let rows = load_status(repo.path());
+        let rows = load_status(repo.path(), &[]);
         let codes: Vec<String> = rows.iter().map(|e| format!("{}{}", e.x, e.y)).collect();
         for code in ["MM", "A ", "RM", "??"] {
             assert!(
@@ -1409,7 +1557,7 @@ mod tests {
             assert!(ok, "deleting `{}` failed: {out}", row.path);
         }
 
-        let left: Vec<String> = load_status(repo.path())
+        let left: Vec<String> = load_status(repo.path(), &[])
             .iter()
             .map(|e| format!("{}{} {}", e.x, e.y, e.path))
             .collect();

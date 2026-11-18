@@ -362,7 +362,7 @@ const IN_A_FORM: HelpSection = (
         ("type", "fill the field"),
         ("tab shift-tab", "the next, previous field"),
         (CTRL_Y_MOVE, "the next, previous field"),
-        ("↵", "the next field, or submit on the last"),
+        ("↵", "submit, from any field"),
         ("esc", "cancel"),
     ],
 );

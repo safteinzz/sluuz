@@ -94,6 +94,7 @@ Legend: left column staged (green) · right column unstaged (red) · `MM` both �
 
 ```bash
 slu istatus              # the two columns, with the diffs
+slu istatus src/         # only what changed under that path
 slu status -sb           # real git, passed straight through
 ```
 

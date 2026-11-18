@@ -23,6 +23,9 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// failure, never enough to fill the screen with it.
 const MAX_ERR_LINES: usize = 40;
 
+/// The one-off alias `run_editor` has git run the editor as.
+const EDITOR_ALIAS: &str = "sluuz-editor";
+
 /// What came back from handing the terminal over.
 pub enum DiffTool {
     /// The tool ran and had nothing to say.
@@ -93,24 +96,21 @@ pub fn run_difftool(
     let _ = terminal.clear();
 
     match outcome {
-        Err(e) => DiffTool::Failed(Modal::new(
+        Err(_) => DiffTool::Failed(Modal::new(
             " difftool would not start ",
-            format!("Could not run git difftool: {e}"),
+            "could not run `git difftool`: check that `git` is on your PATH",
         )),
         Ok((status, said)) if !status.success() => {
-            let code = match status.code() {
-                Some(c) => c.to_string(),
-                None => "a signal".to_string(),
-            };
+            let ended = ended(status);
             let said = tail(&said);
             if said.is_empty() {
                 // A tool that ran fine and was quit with a non-zero code (vim's
                 // `:cq`) has nothing to explain, so it doesn't get a box.
-                DiffTool::Note(format!("difftool exited with status {code}"))
+                DiffTool::Note(format!("difftool {ended}"))
             } else {
                 DiffTool::Failed(Modal::new(
                     " difftool failed ",
-                    format!("git difftool exited with status {code}.\n\n{said}"),
+                    format!("git difftool {ended}.\n\n{said}"),
                 ))
             }
         }
@@ -120,9 +120,9 @@ pub fn run_difftool(
 
 /// Open `path`, relative to `dir`, in the editor git starts for a commit
 /// message: `git var GIT_EDITOR` picks `$GIT_EDITOR`, `core.editor`,
-/// `$VISUAL`, `$EDITOR`, then git's default. The answer is a shell snippet, so
-/// it runs through `sh` the way git runs it, which a Windows without `sh` on
-/// its PATH reports as an editor that would not start.
+/// `$VISUAL`, `$EDITOR`, then git's default. The answer is a shell snippet,
+/// so git runs it too, as a one-off `!` alias: git knows where its own `sh`
+/// is, and Git for Windows leaves it off PATH.
 pub fn run_editor(
     terminal: &mut DefaultTerminal,
     enhanced: bool,
@@ -136,38 +136,55 @@ pub fn run_editor(
              `git config --global core.editor <editor>`",
         ));
     };
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(format!("{editor} \"$@\""))
-        .arg(&editor)
-        .arg(path)
-        .current_dir(dir);
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .arg("-c")
+        .arg(format!("alias.{EDITOR_ALIAS}=!{editor}"))
+        .arg(EDITOR_ALIAS)
+        .arg(path);
     let outcome = suspended(terminal, enhanced, || handoff(cmd));
     let _ = terminal.clear();
 
     match outcome {
         Err(_) => DiffTool::Failed(Modal::new(
             "editor would not start",
-            format!(
-                "`{editor}` runs through `sh`, which could not be started: put `sh` on your PATH"
-            ),
+            format!("could not run `git` to start `{editor}`: check that `git` is on your PATH"),
         )),
         Ok((status, said)) if !status.success() => {
-            let code = match status.code() {
-                Some(c) => c.to_string(),
-                None => "a signal".to_string(),
-            };
-            let said = git_words(&said);
+            // git names the alias only when it could not start the editor,
+            // and then the exit status is git's own
+            let unstarted = said.contains(EDITOR_ALIAS);
+            let kept: Vec<&str> = said.lines().filter(|l| !l.contains(EDITOR_ALIAS)).collect();
+            let said = git_words(&kept.join("\n"));
+            if unstarted {
+                return DiffTool::Failed(Modal::new(
+                    "editor would not start",
+                    format!(
+                        "could not start `{editor}`: set another with \
+                         `git config --global core.editor <editor>`\n\n{said}"
+                    ),
+                ));
+            }
+            let ended = ended(status);
             if said.is_empty() {
-                DiffTool::Note(format!("`{editor}` exited with status {code}"))
+                DiffTool::Note(format!("`{editor}` {ended}"))
             } else {
                 DiffTool::Failed(Modal::new(
                     "editor failed",
-                    format!("`{editor}` exited with status {code}:\n\n{said}"),
+                    format!("`{editor}` {ended}:\n\n{said}"),
                 ))
             }
         }
         Ok(_) => DiffTool::Quiet,
+    }
+}
+
+/// How a program that did not succeed ended, as the words after its name.
+fn ended(status: ExitStatus) -> String {
+    match status.code() {
+        Some(c) => format!("exited with status {c}"),
+        None => "was ended by a signal".to_string(),
     }
 }
 

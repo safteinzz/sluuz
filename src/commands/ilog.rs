@@ -7,7 +7,7 @@
 //! where the app was entered. See `app/` for the levels above it.
 
 use crate::app::App;
-use crate::git::git_capture;
+use crate::git::{git_capture, root_paths};
 use std::io::{self, IsTerminal};
 
 #[derive(clap::Args)]
@@ -32,11 +32,13 @@ pub fn run(args: Args) {
         std::process::exit(1);
     }
 
-    // The user typed their paths relative to the cwd, but git runs against the
-    // repo root - so rewrite them to root-relative, or `slu ilog .env` from a
-    // subdirectory would look for `<root>/.env`.
-    let prefix = git_capture(".", &["rev-parse", "--show-prefix"]).unwrap_or_default();
-    let paths: Vec<String> = args.paths.iter().map(|p| rebase_path(p, &prefix)).collect();
+    let paths = match root_paths(".", &args.paths) {
+        Ok(paths) => paths,
+        Err(said) => {
+            eprintln!("{said}");
+            std::process::exit(1);
+        }
+    };
     let repo =
         git_capture(".", &["rev-parse", "--show-toplevel"]).unwrap_or_else(|| ".".to_string());
 
@@ -55,58 +57,5 @@ pub fn run(args: Args) {
             eprintln!("no commits (or not a git repo)");
             std::process::exit(1);
         }
-    }
-}
-
-/// Rewrite a user-typed path so it is relative to the repo root. `prefix` is
-/// `git rev-parse --show-prefix` (the cwd's path below the root, e.g. `PROD/`,
-/// empty at the root). Absolute paths are left alone - git resolves those
-/// itself. `.` and `..` segments are folded lexically so `../x` from `PROD/`
-/// becomes `x`, not `PROD/../x`.
-fn rebase_path(path: &str, prefix: &str) -> String {
-    if prefix.is_empty() || std::path::Path::new(path).is_absolute() {
-        return path.to_string();
-    }
-    let joined = format!("{prefix}{path}");
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in joined.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            s => parts.push(s),
-        }
-    }
-    parts.join("/")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::rebase_path;
-
-    #[test]
-    fn at_repo_root_paths_pass_through() {
-        assert_eq!(rebase_path(".env", ""), ".env");
-        assert_eq!(rebase_path("src/main.rs", ""), "src/main.rs");
-    }
-
-    #[test]
-    fn subdir_paths_become_root_relative() {
-        // `slu ilog .env` from PROD/ must look for PROD/.env, not <root>/.env.
-        assert_eq!(rebase_path(".env", "PROD/"), "PROD/.env");
-        assert_eq!(rebase_path("src/a.rs", "a/b/"), "a/b/src/a.rs");
-    }
-
-    #[test]
-    fn dot_and_dotdot_segments_fold() {
-        assert_eq!(rebase_path("./.env", "PROD/"), "PROD/.env");
-        assert_eq!(rebase_path("../.env", "PROD/"), ".env");
-        assert_eq!(rebase_path("../other/x", "a/b/"), "a/other/x");
-    }
-
-    #[test]
-    fn absolute_paths_are_left_to_git() {
-        assert_eq!(rebase_path("/tmp/x", "PROD/"), "/tmp/x");
     }
 }
