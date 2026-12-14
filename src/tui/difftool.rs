@@ -47,8 +47,9 @@ fn has_difftool(dir: &str) -> bool {
 }
 
 /// Open one commit's file in the user's difftool, comparing it against its first
-/// parent (or the empty tree for a root commit) - mirroring what `git show`
-/// displays.
+/// parent (or the empty tree for a root commit), as `git show` displays it. A
+/// renamed file is given `orig`, the path it had in that parent, so the tool
+/// opens the old file against the new one.
 pub fn difftool_commit(
     terminal: &mut DefaultTerminal,
     enhanced: bool,

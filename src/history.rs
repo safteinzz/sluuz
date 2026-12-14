@@ -9,6 +9,7 @@
 //! +/- text lines at all. That is the difference that lets `scan` catch secrets
 //! committed in encrypted `.env` files.
 
+use crate::git::unquote_path;
 use std::collections::HashMap;
 use std::process::Command;
 
@@ -28,6 +29,8 @@ pub struct CommitMatch {
 /// One file within a matching commit.
 pub struct FileMatch {
     pub path: String,
+    /// The path it had before, when the commit renamed it.
+    pub orig: Option<String>,
     /// (is_addition, line). Empty for binary/encrypted files - git shows no
     /// +/- lines for those, but pickaxe still flags the file as changed.
     pub lines: Vec<(bool, String)>,
@@ -144,9 +147,14 @@ fn parse_log(output: &str, term: &str, case_insensitive: bool) -> Vec<CommitMatc
                 // shows here is one where the term's count changed.
                 c.files.push(FileMatch {
                     path,
+                    orig: None,
                     lines: Vec::new(),
                 });
             } else if let Some(file) = c.files.last_mut() {
+                if let Some(from) = line.strip_prefix("rename from ") {
+                    file.orig = Some(unquote_path(from));
+                    continue;
+                }
                 // Capture +/- lines that contain the term, attaching them to the
                 // file whose diff we're currently inside. Skip the +++/--- headers.
                 let is_add = line.starts_with('+') && !line.starts_with("+++");
@@ -178,9 +186,12 @@ fn parse_log(output: &str, term: &str, case_insensitive: bool) -> Vec<CommitMatc
 /// name there. Returns None for any other line.
 fn parse_diff_header(line: &str) -> Option<String> {
     let rest = line.strip_prefix("diff --git ")?;
-    // Split on the last " b/" so paths containing " b/" earlier don't trip us up.
-    let idx = rest.rfind(" b/")?;
-    Some(rest[idx + 3..].to_string())
+    // git quotes each side by itself, and inside a quoted one every quote
+    // follows a backslash, so only the `b/` side's own can follow a space
+    let side = if rest.ends_with('"') { " \"b/" } else { " b/" };
+    // the last one, so a path holding " b/" earlier does not trip this up
+    let name = unquote_path(&rest[rest.rfind(side)? + 1..]);
+    name.strip_prefix("b/").map(str::to_string)
 }
 
 /// Fold the files/lines of `from` into `into` (same commit matched by another
@@ -196,5 +207,117 @@ fn merge(into: &mut CommitMatch, from: CommitMatch) {
         } else {
             into.files.push(file);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pickaxe;
+    use crate::git::git_capture;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A throwaway repo under the system temp dir, deleted when it goes out of
+    /// scope, a failing assertion included.
+    struct TempRepo(PathBuf);
+
+    impl TempRepo {
+        fn new(tag: &str) -> TempRepo {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("sluuz-history-{tag}-{stamp}"));
+            fs::create_dir_all(&dir).expect("temp dir");
+            let repo = TempRepo(dir);
+            repo.git(&["init", "-q"]);
+            // set here so the machine's own git config cannot hide a rename
+            repo.git(&["config", "diff.renames", "true"]);
+            repo
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().expect("utf-8 temp path")
+        }
+
+        fn git(&self, args: &[&str]) {
+            git_capture(self.path(), args).unwrap_or_else(|| panic!("git {args:?}"));
+        }
+
+        /// Writes `file` and commits everything staged with it, as a named
+        /// author with signing off so the machine's git config cannot fail it.
+        fn commit(&self, file: &str, text: &str) {
+            fs::write(self.0.join(file), text).expect("write fixture");
+            self.git(&["add", file]);
+            self.git(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                file,
+            ]);
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const FILLER: &str = "one = 1\ntwo = 2\nthree = 3\nfour = 4\nfive = 5\nsix = 6\n";
+
+    #[test]
+    fn a_term_in_a_file_git_quotes_the_name_of_is_found() {
+        let repo = TempRepo::new("quoted");
+        // git quotes the first for its non-ASCII byte and the second for its
+        // quote, which Windows allows in no file name
+        let names: &[&str] = if cfg!(windows) {
+            &["año.py"]
+        } else {
+            &["año.py", "sa\"y.py"]
+        };
+        for name in names {
+            repo.commit(name, &format!("{FILLER}token = \"fake-term-{name}\"\n"));
+        }
+
+        let found = pickaxe(repo.path(), &["fake-term".to_string()], false);
+        let mut hits: Vec<(&str, usize)> = found
+            .iter()
+            .flat_map(|c| &c.files)
+            .map(|f| (f.path.as_str(), f.lines.len()))
+            .collect();
+        hits.sort_unstable();
+        let wanted: Vec<(&str, usize)> = names.iter().map(|name| (*name, 1)).collect();
+        assert_eq!(
+            hits, wanted,
+            "each file under its name on disk, with the line holding the term"
+        );
+    }
+
+    #[test]
+    fn a_hit_in_a_renamed_file_knows_the_path_it_had() {
+        let repo = TempRepo::new("renamed");
+        repo.commit("old.py", FILLER);
+        repo.git(&["mv", "old.py", "new.py"]);
+        repo.commit("new.py", &format!("{FILLER}token = \"fake-term\"\n"));
+
+        let found = pickaxe(repo.path(), &["fake-term".to_string()], false);
+        let files: Vec<(&str, Option<&str>)> = found
+            .iter()
+            .flat_map(|c| &c.files)
+            .map(|f| (f.path.as_str(), f.orig.as_deref()))
+            .collect();
+        assert_eq!(
+            files,
+            [("new.py", Some("old.py"))],
+            "the renamed file, and where it came from"
+        );
     }
 }

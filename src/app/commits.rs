@@ -231,12 +231,13 @@ impl App {
         self.fsel.idx().map(|i| &self.files[i])
     }
 
-    /// Its path.
+    /// Path of the file the cursor is on in the files pane.
     pub(super) fn file_path(&self) -> Option<&str> {
         self.file().map(|f| f.path.as_str())
     }
 
-    /// That path and, for a renamed file, the one it had before.
+    /// `file_path`, owned, and the path that file had before when the commit
+    /// renamed it, which is what its diff and its difftool run are against.
     pub(super) fn file_paths(&self) -> Option<(String, Option<String>)> {
         self.file()
             .map(|f| (f.path.clone(), f.renamed_from().map(str::to_string)))

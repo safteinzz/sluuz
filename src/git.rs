@@ -324,6 +324,46 @@ pub fn first_line(s: &str) -> String {
         .to_string()
 }
 
+/// Goes before a git command whose diff the highlighter reads: a non-ASCII path
+/// is then printed as it is, where git's default quotes it with its bytes in
+/// octal and the quote hides the extension the syntax is picked by.
+pub const RAW_PATHS: [&str; 2] = ["-c", "core.quotePath=false"];
+
+/// A path as git prints it in a diff header, read back to the name on disk.
+/// git wraps a name holding a quote, a backslash, a control character or
+/// (unless `core.quotePath` is off) a non-ASCII byte in double quotes and
+/// escapes those bytes, the non-ASCII ones as three octal digits.
+pub fn unquote_path(printed: &str) -> String {
+    let Some(inner) = printed.strip_prefix('"').and_then(|p| p.strip_suffix('"')) else {
+        return printed.to_string();
+    };
+    let mut name = Vec::with_capacity(inner.len());
+    let mut bytes = inner.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            name.push(byte);
+            continue;
+        }
+        match bytes.next() {
+            Some(b'a') => name.push(0x07),
+            Some(b'b') => name.push(0x08),
+            Some(b't') => name.push(b'\t'),
+            Some(b'n') => name.push(b'\n'),
+            Some(b'v') => name.push(0x0b),
+            Some(b'f') => name.push(0x0c),
+            Some(b'r') => name.push(b'\r'),
+            Some(high @ b'0'..=b'3') => {
+                let low = bytes.by_ref().take(2).filter(u8::is_ascii_digit);
+                name.push(low.fold(high - b'0', |n, digit| (n << 3) | (digit - b'0')));
+            }
+            // `\"` and `\\` stand for the character itself
+            Some(other) => name.push(other),
+            None => {}
+        }
+    }
+    String::from_utf8_lossy(&name).into_owned()
+}
+
 /// How many lines of git's own complaint a box shows.
 const GIT_WORDS: usize = 5;
 

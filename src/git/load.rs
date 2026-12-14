@@ -4,7 +4,7 @@
 //! Every loader takes the repo to read, so one view can walk several repos in
 //! the same session. `"."` is the current one.
 
-use crate::git::{RepoStatus, SEP, git_capture, git_capture_raw};
+use crate::git::{RAW_PATHS, RepoStatus, SEP, git_capture, git_capture_raw};
 use crate::tui::highlight::{Blob, DiffContext};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -1195,26 +1195,40 @@ const FIRST_PARENT: &str = "--diff-merges=first-parent";
 /// When `pathspec` is non-empty, only files matching it are returned (so a
 /// path-filtered `ilog` shows just that file's change in each commit).
 pub fn load_files(repo: &str, hash: &str, pathspec: &[&str]) -> Vec<FileEntry> {
-    let mut args = vec!["show", "--name-status", "--format=", FIRST_PARENT, hash];
+    // `-z`, because without it git quotes and escapes a name it finds unusual
+    let mut args = vec![
+        "show",
+        "--name-status",
+        "-z",
+        "--format=",
+        FIRST_PARENT,
+        hash,
+    ];
     if !pathspec.is_empty() {
         args.push("--");
         args.extend_from_slice(pathspec);
     }
-    git_capture(repo, &args)
-        .map(|out| {
-            out.lines()
-                .filter(|l| !l.is_empty())
-                .filter_map(|line| {
-                    let mut parts = line.split('\t');
-                    let status = parts.next()?.chars().next()?;
-                    // a rename or copy is "R100\told\tnew"
-                    let path = parts.next_back()?.to_string();
-                    let orig = parts.next().map(str::to_string);
-                    Some(FileEntry { status, path, orig })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(out) = git_capture_raw(repo, &args) else {
+        return Vec::new();
+    };
+    // each record is "M\0path\0", or "R100\0old\0new\0" for a rename or copy
+    let mut fields = out.split('\0');
+    let mut files = Vec::new();
+    while let Some(status) = fields.next().and_then(|f| f.chars().next()) {
+        let orig = matches!(status, 'R' | 'C')
+            .then(|| fields.next())
+            .flatten()
+            .map(str::to_string);
+        let Some(path) = fields.next() else {
+            break;
+        };
+        files.push(FileEntry {
+            status,
+            path: path.to_string(),
+            orig,
+        });
+    }
+    files
 }
 
 /// One file's raw `git show` diff text (fetched once, then re-rendered locally
@@ -1222,7 +1236,8 @@ pub fn load_files(repo: &str, hash: &str, pathspec: &[&str]) -> Vec<FileEntry> {
 /// `orig`, the path it had before: with only the new path in the pathspec, git
 /// has nothing to pair it with and shows a file wholly added.
 pub fn load_diff_raw(repo: &str, hash: &str, path: &str, orig: Option<&str>) -> String {
-    let mut args = vec!["show", "--format=", FIRST_PARENT, "-M", hash, "--"];
+    let mut args = RAW_PATHS.to_vec();
+    args.extend(["show", "--format=", FIRST_PARENT, "-M", hash, "--"]);
     args.extend(orig);
     args.push(path);
     git_capture(repo, &args).unwrap_or_default()
@@ -1368,6 +1383,21 @@ mod tests {
             added,
             ["+D"],
             "only the edited line is added, not the whole renamed file"
+        );
+    }
+
+    #[test]
+    fn a_file_with_a_non_ascii_name_is_listed_by_that_name_and_has_a_diff() {
+        let repo = TempRepo::new("non-ascii");
+        repo.commit("año.py", "a\nb\nc\n", "base");
+        repo.commit("año.py", "a\nB\nc\n", "edit");
+
+        let files = load_files(repo.path(), "HEAD", &[]);
+        let names: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(names, ["año.py"], "the name on disk, not git's quoted form");
+        assert!(
+            load_diff_raw(repo.path(), "HEAD", "año.py", None).contains("@@"),
+            "`año.py` is listed for the commit but has no hunk to show"
         );
     }
 

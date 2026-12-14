@@ -19,7 +19,7 @@
 //! This is the interactive counterpart to `slu repos` (which is cross-repo).
 
 use crate::git::load::load_blob;
-use crate::git::{git_capture, git_capture_raw, git_run, git_words, root_paths};
+use crate::git::{RAW_PATHS, git_capture, git_capture_raw, git_run, git_words, root_paths};
 use crate::tui::FRAME;
 use crate::tui::difffeed::DiffFeed;
 use crate::tui::difftool::{DiffTool, run_difftool, run_editor};
@@ -855,10 +855,13 @@ fn diff_for(root: &str, entry: &Entry, scope: Scope) -> String {
     if entry.untracked() {
         let nul = if cfg!(windows) { "NUL" } else { "/dev/null" };
         // `--no-index` exits non-zero when files differ, so read it via git_run.
-        let (_, out) = git_run(root, &["diff", "--no-index", "--", nul, &entry.path]);
+        let mut args = RAW_PATHS.to_vec();
+        args.extend(["diff", "--no-index", "--", nul, &entry.path]);
+        let (_, out) = git_run(root, &args);
         return out;
     }
-    let mut args = vec!["diff"];
+    let mut args = RAW_PATHS.to_vec();
+    args.push("diff");
     args.extend(diff_args(entry, cached(entry, scope)));
     git_capture(root, &args).unwrap_or_default()
 }

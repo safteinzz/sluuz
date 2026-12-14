@@ -76,6 +76,8 @@ struct Hit {
     date: String,
     subject: String,
     file: String,
+    /// The path `file` had before, when the commit renamed it.
+    orig: Option<String>,
     line: String,
     is_add: bool,
     /// Indices into the submitted terms that this line contains. Empty means
@@ -327,8 +329,8 @@ impl App {
     fn refresh_diff(&mut self) {
         match self.visible.get(self.sel).map(|&i| &self.hits[i]) {
             Some(h) => {
-                let raw = load_diff_raw(&h.repo_path, &h.full, &h.file, None);
-                let ctx = commit_diff_ctx(&h.repo_path, &h.full, &h.file, None);
+                let raw = load_diff_raw(&h.repo_path, &h.full, &h.file, h.orig.as_deref());
+                let ctx = commit_diff_ctx(&h.repo_path, &h.full, &h.file, h.orig.as_deref());
                 self.prepared = prepare_diff(&raw, ctx);
                 self.diff = render_prepared(&self.prepared, self.width, 0);
             }
@@ -408,7 +410,15 @@ impl App {
             && let Some(h) = self.visible.get(self.sel).map(|&i| &self.hits[i])
         {
             let (repo, full, file) = (h.repo_path.clone(), h.full.clone(), h.file.clone());
-            let outcome = difftool_commit(terminal, self.enhanced, &repo, &full, &file, None);
+            let orig = h.orig.clone();
+            let outcome = difftool_commit(
+                terminal,
+                self.enhanced,
+                &repo,
+                &full,
+                &file,
+                orig.as_deref(),
+            );
             self.width = pane_width(terminal);
             match outcome {
                 DiffTool::Quiet => {}
@@ -506,6 +516,7 @@ fn push_hits(out: &mut Vec<Hit>, repo: &str, repo_path: &str, c: &CommitMatch, t
             date: c.date.clone(),
             subject: c.subject.clone(),
             file: file.path.clone(),
+            orig: file.orig.clone(),
             line,
             is_add,
             matched,
@@ -716,6 +727,7 @@ mod tests {
             date: "2026-01-01".into(),
             subject: "s".into(),
             file: "f".into(),
+            orig: None,
             line: "l".into(),
             is_add: true,
             matched,
