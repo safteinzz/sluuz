@@ -55,13 +55,17 @@ pub fn difftool_commit(
     dir: &str,
     hash: &str,
     path: &str,
+    orig: Option<&str>,
 ) -> DiffTool {
     let base = if commit_has_parent(dir, hash) {
         format!("{hash}^")
     } else {
         EMPTY_TREE.to_string()
     };
-    run_difftool(terminal, enhanced, dir, &[&base, hash, "--", path])
+    let mut args = vec!["-M", &base, hash, "--"];
+    args.extend(orig);
+    args.push(path);
+    run_difftool(terminal, enhanced, dir, &args)
 }
 
 fn commit_has_parent(dir: &str, hash: &str) -> bool {

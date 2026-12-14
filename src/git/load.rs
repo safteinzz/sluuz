@@ -193,6 +193,16 @@ pub fn parse_refs(d: &str) -> Vec<RefLabel> {
 pub struct FileEntry {
     pub status: char,
     pub path: String,
+    /// Where a rename or copy came from.
+    pub orig: Option<String>,
+}
+
+impl FileEntry {
+    /// The path a renamed file had before, which is what its diff is against.
+    /// A copy has none: its source is still there, with a diff of its own.
+    pub fn renamed_from(&self) -> Option<&str> {
+        self.orig.as_deref().filter(|_| self.status == 'R')
+    }
 }
 
 pub struct Tag {
@@ -1197,9 +1207,10 @@ pub fn load_files(repo: &str, hash: &str, pathspec: &[&str]) -> Vec<FileEntry> {
                 .filter_map(|line| {
                     let mut parts = line.split('\t');
                     let status = parts.next()?.chars().next()?;
-                    // last field handles renames ("R100\told\tnew" -> new path)
+                    // a rename or copy is "R100\told\tnew"
                     let path = parts.next_back()?.to_string();
-                    Some(FileEntry { status, path })
+                    let orig = parts.next().map(str::to_string);
+                    Some(FileEntry { status, path, orig })
                 })
                 .collect()
         })
@@ -1207,9 +1218,14 @@ pub fn load_files(repo: &str, hash: &str, pathspec: &[&str]) -> Vec<FileEntry> {
 }
 
 /// One file's raw `git show` diff text (fetched once, then re-rendered locally
-/// for scrolling without re-shelling out to git).
-pub fn load_diff_raw(repo: &str, hash: &str, path: &str) -> String {
-    git_capture(repo, &["show", "--format=", FIRST_PARENT, hash, "--", path]).unwrap_or_default()
+/// for scrolling without re-shelling out to git). A renamed file is given
+/// `orig`, the path it had before: with only the new path in the pathspec, git
+/// has nothing to pair it with and shows a file wholly added.
+pub fn load_diff_raw(repo: &str, hash: &str, path: &str, orig: Option<&str>) -> String {
+    let mut args = vec!["show", "--format=", FIRST_PARENT, "-M", hash, "--"];
+    args.extend(orig);
+    args.push(path);
+    git_capture(repo, &args).unwrap_or_default()
 }
 
 /// One file's whole text at `rev`, untrimmed because indentation is data here.
@@ -1220,15 +1236,16 @@ pub fn load_blob(repo: &str, rev: &str, path: &str) -> Option<String> {
 
 /// The two revisions a commit's diff is against, for `prepare_diff` to prime its
 /// highlighter with. A root commit has no `^`, so its old side simply reads back
-/// nothing and that half is highlighted from the hunk as before.
-pub fn commit_diff_ctx(repo: &str, hash: &str, path: &str) -> DiffContext {
-    let side = |rev: String| -> Blob {
+/// nothing and that half is highlighted from the hunk as before. A renamed
+/// file's old side is read at `orig`, the path it had there.
+pub fn commit_diff_ctx(repo: &str, hash: &str, path: &str, orig: Option<&str>) -> DiffContext {
+    let side = |rev: String, path: &str| -> Blob {
         let (repo, path) = (repo.to_string(), path.to_string());
         Box::new(move || load_blob(&repo, &rev, &path))
     };
     DiffContext {
-        old: Some(side(format!("{hash}^"))),
-        new: Some(side(hash.to_string())),
+        old: Some(side(format!("{hash}^"), orig.unwrap_or(path))),
+        new: Some(side(hash.to_string(), path)),
     }
 }
 
@@ -1315,11 +1332,43 @@ mod tests {
         );
         for file in files {
             assert!(
-                load_diff_raw(repo.path(), "HEAD", &file.path).contains("@@"),
+                load_diff_raw(repo.path(), "HEAD", &file.path, file.renamed_from()).contains("@@"),
                 "`{}` is listed for the merge but has no hunk to show",
                 file.path
             );
         }
+    }
+
+    #[test]
+    fn a_renamed_file_diffs_against_the_path_it_had() {
+        let repo = TempRepo::new("rename");
+        // set here so the machine's own git config cannot hide the rename
+        repo.git(&["config", "diff.renames", "true"]);
+        let text = "a\nb\nc\nd\ne\nf\ng\nh\n";
+        repo.commit("old.py", text, "base");
+        repo.git(&["mv", "old.py", "new.py"]);
+        repo.commit("new.py", &text.replace("d\n", "D\n"), "rename and edit");
+
+        let files = load_files(repo.path(), "HEAD", &[]);
+        let [file] = files.as_slice() else {
+            panic!("a rename is one file, but {} are listed", files.len());
+        };
+        assert_eq!(
+            file.renamed_from(),
+            Some("old.py"),
+            "`{}` should say where it was renamed from",
+            file.path
+        );
+        let raw = load_diff_raw(repo.path(), "HEAD", &file.path, file.renamed_from());
+        let added: Vec<&str> = raw
+            .lines()
+            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+            .collect();
+        assert_eq!(
+            added,
+            ["+D"],
+            "only the edited line is added, not the whole renamed file"
+        );
     }
 
     #[test]

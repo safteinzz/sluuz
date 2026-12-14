@@ -109,10 +109,70 @@ fn ref_spans(refs: &[RefLabel], room: usize) -> Vec<Span<'static>> {
 
 pub fn file_item(f: &FileEntry) -> ListItem<'static> {
     let (color, ch) = status_glyph(f.status);
-    ListItem::new(Line::from(vec![
-        Span::styled(format!("{ch}  "), Style::default().fg(color)),
-        Span::raw(f.path.clone()),
-    ]))
+    let mut spans = vec![Span::styled(format!("{ch}  "), Style::default().fg(color))];
+    match &f.orig {
+        Some(orig) => spans.extend(moved_label(orig, &f.path)),
+        None => spans.push(Span::raw(f.path.clone())),
+    }
+    ListItem::new(Line::from(spans))
+}
+
+/// A moved file's name, with everything but the new part grayed.
+pub fn moved_label(from: &str, to: &str) -> Vec<Span<'static>> {
+    moved_parts(from, to)
+        .into_iter()
+        .map(|(text, part)| {
+            let style = match part {
+                Part::Shared | Part::New => Style::default(),
+                Part::Mark | Part::Old => Style::default().fg(Color::DarkGray),
+            };
+            Span::styled(text.to_string(), style)
+        })
+        .collect()
+}
+
+/// What a piece of a move's name is: shared by both paths, the brace and arrow
+/// notation, or the part only the old or only the new path has.
+enum Part {
+    Shared,
+    Mark,
+    Old,
+    New,
+}
+
+/// `from` and `to` as one name with the parts they share written once, the way
+/// git's `--stat` does: `templates/{ => components}/table.html`.
+fn moved_parts<'a>(from: &'a str, to: &'a str) -> Vec<(&'a str, Part)> {
+    let (a, b) = (from.as_bytes(), to.as_bytes());
+    let common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let pfx = a[..common]
+        .iter()
+        .rposition(|&c| c == b'/')
+        .map_or(0, |i| i + 1);
+    // the suffix may start on the slash that ends the prefix, as git's does
+    let sfx = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take(a.len().min(b.len()) - pfx.saturating_sub(1))
+        .take_while(|(x, y)| x == y)
+        .enumerate()
+        .filter(|(_, (c, _))| **c == b'/')
+        .last()
+        .map_or(0, |(i, _)| i + 1);
+    if pfx == 0 && sfx == 0 {
+        return vec![(from, Part::Old), (" => ", Part::Mark), (to, Part::New)];
+    }
+    let middle = |s: &'a str| &s[pfx..(s.len() - sfx).max(pfx)];
+    vec![
+        (&from[..pfx], Part::Shared),
+        ("{", Part::Mark),
+        (middle(from), Part::Old),
+        (" => ", Part::Mark),
+        (middle(to), Part::New),
+        ("}", Part::Mark),
+        (&from[from.len() - sfx..], Part::Shared),
+    ]
 }
 
 fn status_glyph(status: char) -> (Color, char) {

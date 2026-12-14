@@ -22,9 +22,15 @@ fn haystack(c: &Commit) -> String {
     )
 }
 
-/// A changed file matches on its path and on its status letter.
+/// A changed file matches on its path, on the one it was moved from and on
+/// its status letter.
 fn file_haystack(f: &FileEntry) -> String {
-    format!("{} {}", f.status, f.path)
+    format!(
+        "{} {} {}",
+        f.status,
+        f.path,
+        f.orig.as_deref().unwrap_or("")
+    )
 }
 
 /// Push-state filter over the loaded commits.
@@ -220,8 +226,19 @@ impl App {
         self.csel.idx().map(|i| self.commits[i].hash.as_str())
     }
 
-    /// Path of the file the cursor is on in the files pane.
+    /// The file the cursor is on in the files pane.
+    pub(super) fn file(&self) -> Option<&FileEntry> {
+        self.fsel.idx().map(|i| &self.files[i])
+    }
+
+    /// Its path.
     pub(super) fn file_path(&self) -> Option<&str> {
-        self.fsel.idx().map(|i| self.files[i].path.as_str())
+        self.file().map(|f| f.path.as_str())
+    }
+
+    /// That path and, for a renamed file, the one it had before.
+    pub(super) fn file_paths(&self) -> Option<(String, Option<String>)> {
+        self.file()
+            .map(|f| (f.path.clone(), f.renamed_from().map(str::to_string)))
     }
 }

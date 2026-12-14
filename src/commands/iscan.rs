@@ -327,8 +327,8 @@ impl App {
     fn refresh_diff(&mut self) {
         match self.visible.get(self.sel).map(|&i| &self.hits[i]) {
             Some(h) => {
-                let raw = load_diff_raw(&h.repo_path, &h.full, &h.file);
-                let ctx = commit_diff_ctx(&h.repo_path, &h.full, &h.file);
+                let raw = load_diff_raw(&h.repo_path, &h.full, &h.file, None);
+                let ctx = commit_diff_ctx(&h.repo_path, &h.full, &h.file, None);
                 self.prepared = prepare_diff(&raw, ctx);
                 self.diff = render_prepared(&self.prepared, self.width, 0);
             }
@@ -408,7 +408,7 @@ impl App {
             && let Some(h) = self.visible.get(self.sel).map(|&i| &self.hits[i])
         {
             let (repo, full, file) = (h.repo_path.clone(), h.full.clone(), h.file.clone());
-            let outcome = difftool_commit(terminal, self.enhanced, &repo, &full, &file);
+            let outcome = difftool_commit(terminal, self.enhanced, &repo, &full, &file, None);
             self.width = pane_width(terminal);
             match outcome {
                 DiffTool::Quiet => {}

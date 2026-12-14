@@ -35,16 +35,15 @@ impl App {
     /// pane opens empty. A move that supersedes this one bumps the sequence,
     /// and the answer to the old one is dropped when it lands.
     pub(super) fn open_diff(&mut self) {
-        let (Some(hash), Some(path)) = (
-            self.commit_hash().map(str::to_string),
-            self.file_path().map(str::to_string),
-        ) else {
+        let (Some(hash), Some((path, orig))) =
+            (self.commit_hash().map(str::to_string), self.file_paths())
+        else {
             return;
         };
         let repo = self.repo.clone();
         self.dfeed.request(move || {
-            let raw = load_diff_raw(&repo, &hash, &path);
-            (raw, commit_diff_ctx(&repo, &hash, &path))
+            let raw = load_diff_raw(&repo, &hash, &path, orig.as_deref());
+            (raw, commit_diff_ctx(&repo, &hash, &path, orig.as_deref()))
         });
         self.prepared = RenderedDiff::default();
         self.diff_scroll = 0;
@@ -189,11 +188,18 @@ impl App {
 
     /// Hand the file to the user's `git difftool`, then take the terminal back.
     pub(super) fn difftool(&mut self, terminal: &mut DefaultTerminal) {
-        let (Some(hash), Some(path)) = (self.commit_hash(), self.file_path()) else {
+        let (Some(hash), Some((path, orig))) = (self.commit_hash(), self.file_paths()) else {
             return;
         };
-        let (hash, path) = (hash.to_string(), path.to_string());
-        let outcome = difftool_commit(terminal, self.enhanced, &self.repo, &hash, &path);
+        let hash = hash.to_string();
+        let outcome = difftool_commit(
+            terminal,
+            self.enhanced,
+            &self.repo,
+            &hash,
+            &path,
+            orig.as_deref(),
+        );
         self.width = crate::tui::pane_width(terminal);
         match outcome {
             DiffTool::Quiet => {}
